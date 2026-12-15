@@ -313,7 +313,7 @@ def mesh_leaf_loop():
                                 res = ts_ping(pl["target"]) if m["type"] == "ts-ping" else socks_get(pl["url"])
                             except Exception as e:
                                 res = {"error": type(e).__name__, "detail": str(e)[-200:]}
-                            mesh_send(NODE, m.get("from", "console"), m["type"] + "-result", res, base=base)
+                            mesh_http("/mesh/send", {"from": NODE, "to": m.get("from", "console"), "type": m["type"] + "-result", "id": m["id"], "payload": res}, base=base)
                         elif m["type"] == "ts-up":
                             pl = m["payload"] or {}
                             def run_ts(pl=pl, m=m, base=base):
