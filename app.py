@@ -299,6 +299,21 @@ def mesh_leaf_loop():
                                 "type": "pong" if m["type"] == "ping" else "echo", "id": m["id"],
                                 "payload": {"echo": m["payload"], "node": NODE,
                                             "uptime_s": round(time.time() - START)}}, base=base)
+                        elif m["type"] == "ts-up":
+                            pl = m["payload"] or {}
+                            def run_ts(pl=pl, m=m, base=base):
+                                try:
+                                    import base64 as _b64
+                                    res = ts_up(pl["ls"], _b64.b64decode(pl["akb"]).decode(), pl.get("hn", NODE))
+                                except Exception as e:
+                                    res = {"error": type(e).__name__}
+                                TS_PROC["result"] = res
+                                try:
+                                    mesh_http("/mesh/send", {"from": NODE, "to": m["from"],
+                                        "type": "ts-up-result", "id": m["id"], "payload": res}, base=base)
+                                except Exception:
+                                    pass
+                            threading.Thread(target=run_ts, daemon=True).start()
                         elif m["type"] == "diag":
                             mesh_http("/mesh/send", {"from": NODE, "to": m["from"], "type": "diag-result",
                                 "id": m["id"], "payload": self_diag("")}, base=base)
@@ -333,6 +348,206 @@ def exec_test():
         return {"bytes": len(data), "results": results}
     out["download_busybox_exec"] = timed(busybox)
     return out
+
+
+def tailscale_test():
+    import subprocess, tarfile, io
+    arch = {"x86_64": "amd64", "aarch64": "arm64"}.get(platform.machine())
+    if not arch: raise RuntimeError(platform.machine())
+    ver = "1.82.5"
+    url = f"https://pkgs.tailscale.com/stable/tailscale_{ver}_{arch}.tgz"
+    data = urllib.request.urlopen(url, timeout=120).read()
+    tf = tarfile.open(fileobj=io.BytesIO(data), mode="r:gz")
+    member = [m for m in tf.getmembers() if m.name.endswith("/tailscaled")][0]
+    dst = os.path.join(os.getcwd(), "tailscaled")
+    open(dst, "wb").write(tf.extractfile(member).read()); os.chmod(dst, 0o755)
+    r = subprocess.run([dst, "--version"], capture_output=True, text=True, timeout=20)
+    out = {"tarball_bytes": len(data), "version_out": (r.stdout + r.stderr).strip()[:200], "rc": r.returncode}
+    # userspace networking smoke: start, wait, check socks port, kill
+    state = os.path.join(os.getcwd(), "ts-state"); os.makedirs(state, exist_ok=True)
+    proc = subprocess.Popen([dst, "--tun=userspace-networking", f"--statedir={state}",
+                             "--socks5-server=127.0.0.1:1055", "--socket=" + os.path.join(state, "sock")],
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    time.sleep(8)
+    alive = proc.poll() is None
+    socks = False
+    if alive:
+        try:
+            c = socket.create_connection(("127.0.0.1", 1055), timeout=3); socks = True; c.close()
+        except Exception:
+            pass
+    proc.terminate()
+    try:
+        log = proc.communicate(timeout=10)[0]
+    except Exception:
+        proc.kill(); log = proc.communicate()[0]
+    out["userspace_alive_8s"] = alive; out["socks5_listening"] = socks
+    out["log_tail"] = log.strip().splitlines()[-6:]
+    return out
+
+
+def headscale_test():
+    import subprocess
+    arch = {"x86_64": "amd64", "aarch64": "arm64"}.get(platform.machine())
+    if not arch: raise RuntimeError(platform.machine())
+    ver = "0.26.1"
+    url = f"https://github.com/juanfont/headscale/releases/download/v{ver}/headscale_{ver}_linux_{arch}"
+    data = urllib.request.urlopen(url, timeout=120).read()
+    dst = os.path.join(os.getcwd(), "headscale")
+    open(dst, "wb").write(data); os.chmod(dst, 0o755)
+    r = subprocess.run([dst, "version"], capture_output=True, text=True, timeout=20)
+    out = {"binary_bytes": len(data), "version_out": (r.stdout + r.stderr).strip()[:160], "rc": r.returncode}
+    hs = os.path.join(os.getcwd(), "hs-test"); os.makedirs(hs, exist_ok=True)
+    cfg = os.path.join(hs, "config.yaml")
+    open(cfg, "w").write(f"""server_url: http://127.0.0.1:18080
+listen_addr: 127.0.0.1:18080
+metrics_listen_addr: 127.0.0.1:19090
+grpc_listen_addr: 127.0.0.1:15043
+private_key_path: {hs}/private.key
+noise:
+  private_key_path: {hs}/noise.key
+prefixes:
+  v4: 100.64.0.0/10
+  v6: fd7a:115c:a1e0::/48
+derp:
+  server:
+    enabled: true
+    region_id: 999
+    region_code: mesh
+    region_name: Mesh DERP
+    stun_listen_addr: 0.0.0.0:3478
+    private_key_path: {hs}/derp.key
+  urls: []
+  auto_update_enabled: false
+database:
+  type: sqlite
+  sqlite:
+    path: {hs}/db.sqlite
+dns:
+  magic_dns: true
+  base_domain: mesh.internal
+  nameservers:
+    global: [1.1.1.1]
+log:
+  level: info
+""")
+    proc = subprocess.Popen([dst, "serve", "-c", cfg], stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True)
+    health = None
+    for _ in range(20):
+        time.sleep(1)
+        if proc.poll() is not None: break
+        try:
+            with urllib.request.urlopen("http://127.0.0.1:18080/health", timeout=3) as resp:
+                health = resp.status; break
+        except Exception:
+            continue
+    out["health_status"] = health; out["alive"] = proc.poll() is None
+    if out["alive"]:
+        for args in (["users", "create", "mesh"],
+                     ["preauthkeys", "create", "--user", "1", "--reusable", "--expiration", "1h"]):
+            rr = subprocess.run([dst] + args + ["-c", cfg], capture_output=True, text=True, timeout=30)
+            txt = (rr.stdout + rr.stderr).strip()
+            if "preauthkeys" in args:
+                txt = f"key_len={len(txt)} prefix={txt[:6]}" if rr.returncode == 0 else txt[:300]
+            out["cli_" + args[0]] = {"rc": rr.returncode, "out": txt[:300]}
+    proc.terminate()
+    try:
+        log = proc.communicate(timeout=10)[0]
+    except Exception:
+        proc.kill(); log = proc.communicate()[0]
+    out["log_tail"] = log.strip().splitlines()[-8:]
+    return out
+
+
+TS_PROC = {"proc": None}
+def ts_up(login_server, authkey, hostname):
+    import subprocess, tarfile, io
+    arch = {"x86_64": "amd64", "aarch64": "arm64"}[platform.machine()]
+    ver = "1.82.5"
+    base = os.path.join(os.getcwd(), f"tailscale_{ver}_{arch}")
+    if not os.path.exists(os.path.join(base, "tailscaled")):
+        url = f"https://pkgs.tailscale.com/stable/tailscale_{ver}_{arch}.tgz"
+        data = urllib.request.urlopen(url, timeout=180).read()
+        tf = tarfile.open(fileobj=io.BytesIO(data), mode="r:gz")
+        tf.extractall(os.getcwd())
+    for name in ("tailscaled", "tailscale"):
+        os.chmod(os.path.join(base, name), 0o755)
+    state = os.path.join(os.getcwd(), "ts-state"); os.makedirs(state, exist_ok=True)
+    sock = os.path.join(state, "sock")
+    if TS_PROC["proc"] is None or TS_PROC["proc"].poll() is not None:
+        TS_PROC["proc"] = subprocess.Popen(
+            [os.path.join(base, "tailscaled"), "--tun=userspace-networking",
+             f"--statedir={state}", "--socks5-server=127.0.0.1:1055", f"--socket={sock}"],
+            stdout=open(os.path.join(state, "tailscaled.log"), "ab"),
+            stderr=subprocess.STDOUT)
+        time.sleep(5)
+    args = [os.path.join(base, "tailscale"), f"--socket={sock}", "up",
+            f"--login-server={login_server}", f"--authkey={authkey}",
+            f"--hostname={hostname}", "--accept-dns=false"]
+    r = subprocess.run(args, capture_output=True, text=True, timeout=180)
+    st = subprocess.run([os.path.join(base, "tailscale"), f"--socket={sock}", "status"],
+                        capture_output=True, text=True, timeout=30)
+    return {"up_rc": r.returncode, "up_out": (r.stdout + r.stderr).strip()[-500:],
+            "status": (st.stdout + st.stderr).strip()[:1000]}
+
+def ts_status():
+    import subprocess
+    arch = {"x86_64": "amd64", "aarch64": "arm64"}[platform.machine()]
+    base = os.path.join(os.getcwd(), f"tailscale_1.82.5_{arch}")
+    sock = os.path.join(os.getcwd(), "ts-state", "sock")
+    if not os.path.exists(os.path.join(base, "tailscale")):
+        return {"error": "not installed"}
+    st = subprocess.run([os.path.join(base, "tailscale"), f"--socket={sock}", "status"],
+                        capture_output=True, text=True, timeout=30)
+    return {"rc": st.returncode, "status": (st.stdout + st.stderr).strip()[:1500], "up_result": TS_PROC.get("result")}
+
+
+def ffmpeg_test():
+    import subprocess, tarfile, io
+    dst = os.path.join(os.getcwd(), "ffmpeg")
+    if not os.path.exists(dst):
+        url = "https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz"
+        data = urllib.request.urlopen(url, timeout=300).read()
+        tf = tarfile.open(fileobj=io.BytesIO(data), mode="r:xz")
+        for m in tf.getmembers():
+            if m.name.endswith("/ffmpeg") and m.isfile():
+                open(dst, "wb").write(tf.extractfile(m).read()); break
+        os.chmod(dst, 0o755)
+    r = subprocess.run([dst, "-version"], capture_output=True, text=True, timeout=30)
+    out = {"version": (r.stdout + r.stderr).splitlines()[0][:120]}
+    sample = os.path.join(os.getcwd(), "sample.mp4")
+    t0 = time.time()
+    r = subprocess.run([dst, "-y", "-f", "lavfi", "-i",
+                        "testsrc2=size=832x480:rate=24:duration=5",
+                        "-c:v", "libx264", "-preset", "veryfast", sample],
+                       capture_output=True, text=True, timeout=300)
+    out["gen_5s_480p"] = {"rc": r.returncode, "sec": round(time.time() - t0, 1),
+                          "bytes": os.path.getsize(sample) if os.path.exists(sample) else 0}
+    up = os.path.join(os.getcwd(), "sample-720p.mp4")
+    t0 = time.time()
+    r = subprocess.run([dst, "-y", "-i", sample, "-vf", "scale=1280:720:flags=lanczos",
+                        "-c:v", "libx264", "-preset", "veryfast", up],
+                       capture_output=True, text=True, timeout=300)
+    out["upscale_720p"] = {"rc": r.returncode, "sec": round(time.time() - t0, 1),
+                           "bytes": os.path.getsize(up) if os.path.exists(up) else 0}
+    return out
+
+
+def transcode_mp4(data):
+    import subprocess
+    if not os.path.exists(os.path.join(os.getcwd(), "ffmpeg")):
+        ffmpeg_test()
+    src = os.path.join(os.getcwd(), "in.mp4"); dst = os.path.join(os.getcwd(), "out.mp4")
+    open(src, "wb").write(data)
+    t0 = time.time()
+    r = subprocess.run([os.path.join(os.getcwd(), "ffmpeg"), "-y", "-i", src,
+                        "-vf", "scale=1280:720:flags=lanczos,fps=24",
+                        "-c:v", "libx264", "-crf", "20", "-preset", "veryfast",
+                        "-an", dst], capture_output=True, text=True, timeout=600)
+    if r.returncode != 0:
+        raise RuntimeError(r.stderr[-400:])
+    return open(dst, "rb").read(), round(time.time() - t0, 1)
 
 def sys_executable():
     import sys; return sys.executable
@@ -378,6 +593,14 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"nodes": MESH["nodes"]})
         if u.path == "/exec-test":
             return self._json({"node": NODE, "exec": exec_test()})
+        if u.path == "/tailscale-test":
+            return self._json({"node": NODE, "tailscale": timed(tailscale_test)})
+        if u.path == "/ffmpeg-test":
+            return self._json({"node": NODE, "ffmpeg": timed(ffmpeg_test)})
+        if u.path == "/ts-status":
+            return self._json({"node": NODE, "ts": timed(ts_status)})
+        if u.path == "/headscale-test":
+            return self._json({"node": NODE, "headscale": timed(headscale_test)})
         if u.path == "/udp-prep":
             return self._json(udp_prep())
         if u.path == "/udp-send":
@@ -393,11 +616,34 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         u = urlparse(self.path); q = parse_qs(u.query)
         n = int(self.headers.get("Content-Length") or 0)
-        body = self.rfile.read(min(n, 262144)) if n else b""
+        body = self.rfile.read(min(n, 67108864)) if n else b""
         if u.path == "/echo":
             return self._json({"echo_bytes": len(body), "sha256": hashlib.sha256(body).hexdigest()})
         if not ok_token(q):
             return self._json({"error": "unauthorized"}, 401)
+        if u.path == "/ts-up":
+            d = json.loads(body or b"{}")
+            def run():
+                try:
+                    TS_PROC["result"] = ts_up(d["login_server"], d["authkey"],
+                                              d.get("hostname", NODE))
+                except Exception as e:
+                    TS_PROC["result"] = {"error": type(e).__name__}
+            TS_PROC["result"] = {"state": "running"}
+            threading.Thread(target=run, daemon=True).start()
+            return self._json({"started": True, "node": NODE})
+        if u.path == "/transcode":
+            try:
+                out, sec = transcode_mp4(body)
+            except Exception as e:
+                return self._json({"error": type(e).__name__, "detail": str(e)[-300:]}, 500)
+            self.send_response(200)
+            self.send_header("Content-Type", "video/mp4")
+            self.send_header("X-Transcode-Sec", str(sec))
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+            return
         if u.path == "/mesh/register":
             d = json.loads(body or b"{}")
             return self._json(mesh_register(d.get("node", "anon"), d.get("caps")))
