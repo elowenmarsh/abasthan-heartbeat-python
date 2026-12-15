@@ -1,6 +1,6 @@
 # Mesh probe v1 - heartbeat + private-network capability diagnostics.
 # Fixed targets only; no arbitrary proxying. /probe /peers /collect need ?k=<token>.
-import base64, hashlib, json, os, platform, socket, struct, threading, time
+import base64, hashlib, hmac, json, os, platform, socket, struct, threading, time
 import urllib.request, urllib.error
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -12,6 +12,26 @@ TOKEN_HASH = "9e484f521e54369e0639a3f550e74b1334bbe7406c61b59ac3ae4a0121527853"
 TOKEN_PLAIN = os.environ.get("MESH_TOKEN") or ""  # env injection or private repo
 START = time.time()
 COLLECTED = []
+KEY_INTAKE = {}
+KEY_WINDOW = {"until": 0, "pulls": 0, "audit": []}
+AUTH_FAIL = {}  # ip -> [timestamps]
+
+def auth_fail(ip):
+    now = time.time()
+    lst = [t for t in AUTH_FAIL.get(ip, []) if now - t < 600]
+    lst.append(now); AUTH_FAIL[ip] = lst
+    return len(lst)
+
+def key_window_open():
+    KEY_WINDOW["until"] = time.time() + 600; KEY_WINDOW["pulls"] = 0
+
+def key_pull_allowed(ip, node=""):
+    if time.time() > KEY_WINDOW["until"] or KEY_WINDOW["pulls"] >= 20:
+        return False
+    KEY_WINDOW["pulls"] += 1
+    KEY_WINDOW["audit"].append({"at": datetime.now(timezone.utc).isoformat(), "ip": ip, "node": node})
+    del KEY_WINDOW["audit"][:-50]
+    return True
 
 PEERS = {
     "fadehost": "https://elowenmarsh-heartbeat.fadehost.app/",
@@ -29,7 +49,7 @@ PEERS = {
 
 def ok_token(q):
     k = (q.get("k") or [""])[0]
-    return bool(k) and hashlib.sha256(k.encode()).hexdigest() == TOKEN_HASH
+    return bool(k) and hmac.compare_digest(hashlib.sha256(k.encode()).hexdigest(), TOKEN_HASH)
 
 def timed(fn):
     t = time.time()
@@ -314,6 +334,67 @@ def mesh_leaf_loop():
                             except Exception as e:
                                 res = {"error": type(e).__name__, "detail": str(e)[-200:]}
                             mesh_http("/mesh/send", {"from": NODE, "to": m.get("from", "console"), "type": m["type"] + "-result", "id": m["id"], "payload": res}, base=base)
+                        elif m["type"] == "s3-test":
+                            pl = m.get("payload") or {}
+                            try:
+                                put = s3_request("PUT", pl["endpoint"], pl["bucket"], pl["key"],
+                                                 pl["ak"], base64.b64decode(pl["skb"]).decode(),
+                                                 pl.get("body", "mesh-storage-test").encode(), pl.get("region", "auto"))
+                                get = s3_request("GET", pl["endpoint"], pl["bucket"], pl["key"],
+                                                 pl["ak"], base64.b64decode(pl["skb"]).decode(),
+                                                 b"", pl.get("region", "auto"))
+                                res = {"put": put, "get": get}
+                            except Exception as e:
+                                res = {"error": type(e).__name__, "detail": str(e)[-200:]}
+                            mesh_http("/mesh/send", {"from": NODE, "to": m.get("from", "console"),
+                                "type": "s3-test-result", "id": m["id"], "payload": res}, base=base)
+                        elif m["type"] == "s3-pull-test":
+                            pl = m.get("payload") or {}
+                            try:
+                                req = urllib.request.Request((pl.get("hub") or base) + "/key-pull?k=" + TOKEN_PLAIN,
+                                                             headers={"User-Agent": "Mozilla/5.0"})
+                                kd = json.loads(urllib.request.urlopen(req, timeout=30).read())
+                                put = s3_request("PUT", pl.get("endpoint") or kd["endpoint"], "" if pl.get("virtual") else kd["bucket"], pl.get("key", "mesh-test/hello.txt"),
+                                                 kd["ak"].strip(), kd["sk"].strip(), pl.get("body", "mesh-storage-test").encode(), pl.get("region", "auto"))
+                                get = s3_request("GET", pl.get("endpoint") or kd["endpoint"], "" if pl.get("virtual") else kd["bucket"], pl.get("key", "mesh-test/hello.txt"),
+                                                 kd["ak"].strip(), kd["sk"].strip(), b"", pl.get("region", "auto"))
+                                res = {"put": put, "get": get, "bucket": kd["bucket"]}
+                            except Exception as e:
+                                res = {"error": type(e).__name__, "detail": str(e)[-200:]}
+                            mesh_http("/mesh/send", {"from": NODE, "to": m.get("from", "console"),
+                                "type": "s3-pull-test-result", "id": m["id"], "payload": res}, base=base)
+                        elif m["type"] == "presign-test":
+                            pl = m.get("payload") or {}
+                            try:
+                                req = urllib.request.Request((pl.get("hub") or base) + "/key-pull?k=" + TOKEN_PLAIN,
+                                                             headers={"User-Agent": "Mozilla/5.0"})
+                                kd = json.loads(urllib.request.urlopen(req, timeout=30).read())
+                                key = pl.get("key", "mesh-test/hello.txt")
+                                put_url = s3_presign("PUT", kd["endpoint"], kd["bucket"], key, kd["ak"].strip(), kd["sk"].strip(), region=pl.get("region", "auto"))
+                                get_url = s3_presign("GET", kd["endpoint"], kd["bucket"], key, kd["ak"].strip(), kd["sk"].strip(), region=pl.get("region", "auto"))
+                                r = urllib.request.Request(put_url, data=pl.get("body", "mesh-presigned-test").encode(), method="PUT")
+                                with urllib.request.urlopen(r, timeout=60) as resp:
+                                    put = {"status": resp.status}
+                                with urllib.request.urlopen(get_url, timeout=60) as resp:
+                                    get = {"status": resp.status, "body": resp.read()[:500].decode(errors="ignore")}
+                                res = {"put": put, "get": get, "bucket": kd["bucket"]}
+                            except Exception as e:
+                                res = {"error": type(e).__name__, "detail": str(e)[-300:]}
+                            mesh_http("/mesh/send", {"from": NODE, "to": m.get("from", "console"),
+                                "type": "presign-test-result", "id": m["id"], "payload": res}, base=base)
+                        elif m["type"] == "url-test":
+                            pl = m.get("payload") or {}
+                            try:
+                                req = urllib.request.Request(pl["put_url"], data=pl.get("body", "mesh-storage-test").encode(), method="PUT")
+                                with urllib.request.urlopen(req, timeout=60) as r:
+                                    put = {"status": r.status}
+                                with urllib.request.urlopen(pl["get_url"], timeout=60) as r:
+                                    get = {"status": r.status, "body": r.read()[:500].decode(errors="ignore")}
+                                res = {"put": put, "get": get}
+                            except Exception as e:
+                                res = {"error": type(e).__name__, "detail": str(e)[-200:]}
+                            mesh_http("/mesh/send", {"from": NODE, "to": m.get("from", "console"),
+                                "type": "url-test-result", "id": m["id"], "payload": res}, base=base)
                         elif m["type"] == "ts-up":
                             pl = m["payload"] or {}
                             def run_ts(pl=pl, m=m, base=base):
@@ -530,7 +611,7 @@ def ts_up(login_server, authkey, hostname):
         time.sleep(5)
     args = [os.path.join(base, "tailscale"), f"--socket={sock}", "up",
             f"--login-server={login_server}", f"--authkey={authkey}",
-            f"--hostname={hostname}", "--accept-dns=false"]
+            f"--hostname={hostname}", "--accept-dns=false", "--advertise-tags=tag:mesh-node"]
     r = subprocess.run(args, capture_output=True, text=True, timeout=180)
     st = subprocess.run([os.path.join(base, "tailscale"), f"--socket={sock}", "status"],
                         capture_output=True, text=True, timeout=30)
@@ -542,15 +623,77 @@ def ts_ping(target):
     base = sorted(glob.glob(os.path.join(os.getcwd(), "tailscale_*")))[-1]
     sock = os.path.join(os.getcwd(), "ts-state", "sock")
     r = subprocess.run([os.path.join(base, "tailscale"), f"--socket={sock}",
-                        "ping", "-c", "3", "--timeout", "10s", target],
+                        "ping", "-c", "1", "--timeout", "5s", "--until-direct=false", target],
                        capture_output=True, text=True, timeout=60)
     return {"rc": r.returncode, "out": (r.stdout + r.stderr).strip()[-800:]}
 
 def socks_get(url):
-    import subprocess
-    r = subprocess.run(["curl", "-s", "-m", "20", "--socks5-hostname", "127.0.0.1:1055", url],
-                       capture_output=True, text=True, timeout=30)
-    return {"rc": r.returncode, "body": r.stdout[:300], "err": r.stderr[-200:]}
+    import socket as sk
+    from urllib.parse import urlparse
+    u = urlparse(url); host = u.hostname; port = u.port or 80
+    c = sk.create_connection(("127.0.0.1", 1055), timeout=15)
+    c.sendall(b"\x05\x01\x00"); assert c.recv(2) == b"\x05\x00"
+    ip = sk.inet_aton(host)
+    c.sendall(b"\x05\x01\x00\x01" + ip + port.to_bytes(2, "big"))
+    resp = c.recv(10)
+    if len(resp) < 2 or resp[1] != 0:
+        return {"error": "socks connect failed", "resp": resp.hex()}
+    c.sendall(f"GET {u.path or '/'} HTTP/1.0\r\nHost: {host}\r\n\r\n".encode())
+    data = b""
+    c.settimeout(20)
+    try:
+        while len(data) < 2000:
+            chunk = c.recv(2000)
+            if not chunk: break
+            data += chunk
+    except Exception:
+        pass
+    return {"body": data.decode(errors="ignore")[:500]}
+
+def s3_request(method, endpoint, bucket, key, access, secret, body=b"", region="auto"):
+    """Minimal SigV4 S3 client (stdlib only)."""
+    import hashlib, hmac, datetime as dt
+    host = endpoint.replace("https://", "").replace("http://", "").strip("/")
+    now = dt.datetime.now(dt.timezone.utc)
+    amzdate = now.strftime("%Y%m%dT%H%M%SZ"); datestamp = now.strftime("%Y%m%d")
+    uri = f"/{bucket}/{key}" if bucket else f"/{key}"
+    payload_hash = hashlib.sha256(body).hexdigest()
+    headers = {"host": host, "x-amz-content-sha256": payload_hash, "x-amz-date": amzdate}
+    signed = ";".join(sorted(headers))
+    canon = "\n".join([method, uri, "", "".join(f"{k}:{headers[k]}\n" for k in sorted(headers)), signed, payload_hash])
+    scope = f"{datestamp}/{region}/s3/aws4_request"
+    sts = "\n".join(["AWS4-HMAC-SHA256", amzdate, scope, hashlib.sha256(canon.encode()).hexdigest()])
+    def sign(k, msg): return hmac.new(k, msg.encode(), hashlib.sha256).digest()
+    k = sign(("AWS4" + secret).encode(), datestamp)
+    k = sign(k, region); k = sign(k, "s3"); k = sign(k, "aws4_request")
+    sig = hmac.new(k, sts.encode(), hashlib.sha256).hexdigest()
+    auth = f"AWS4-HMAC-SHA256 Credential={access}/{scope}, SignedHeaders={signed}, Signature={sig}"
+    req = urllib.request.Request(f"https://{host}{uri}", data=body if method == "PUT" else None,
+        method=method, headers={**headers, "Authorization": auth})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            return {"status": r.status, "body": r.read()[:2000].decode(errors="ignore")}
+    except urllib.error.HTTPError as e:
+        return {"status": e.code, "body": e.read()[:500].decode(errors="ignore")}
+
+def s3_presign(method, endpoint, bucket, key, access, secret, expires=604800, region="auto"):
+    import hashlib, hmac, datetime as dt
+    from urllib.parse import quote
+    host = endpoint.replace("https://", "").replace("http://", "").strip("/")
+    now = dt.datetime.now(dt.timezone.utc)
+    amzdate = now.strftime("%Y%m%dT%H%M%SZ"); datestamp = now.strftime("%Y%m%d")
+    scope = f"{datestamp}/{region}/s3/aws4_request"
+    uri = f"/{bucket}/{key}" if bucket else f"/{key}"
+    qs = {"X-Amz-Algorithm": "AWS4-HMAC-SHA256", "X-Amz-Credential": f"{access}/{scope}",
+          "X-Amz-Date": amzdate, "X-Amz-Expires": str(expires), "X-Amz-SignedHeaders": "host"}
+    canon_qs = "&".join(f"{quote(k, safe='')}={quote(v, safe='')}" for k, v in sorted(qs.items()))
+    canon = "\n".join([method, uri, canon_qs, f"host:{host}\n", "host", "UNSIGNED-PAYLOAD"])
+    sts = "\n".join(["AWS4-HMAC-SHA256", amzdate, scope, hashlib.sha256(canon.encode()).hexdigest()])
+    def sign(k, msg): return hmac.new(k, msg.encode(), hashlib.sha256).digest()
+    k = sign(("AWS4" + secret).encode(), datestamp); k = sign(k, region)
+    k = sign(k, "s3"); k = sign(k, "aws4_request")
+    sig = hmac.new(k, sts.encode(), hashlib.sha256).hexdigest()
+    return f"https://{host}{uri}?{canon_qs}&X-Amz-Signature={sig}"
 
 
 def ts_status():
@@ -624,15 +767,51 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
     def do_GET(self):
+        _u = urlparse(self.path); _q = parse_qs(_u.query)
+        if _u.path == "/key-intake":
+            if not ok_token(_q):
+                return self._json({"error": "unauthorized"}, 401)
+            html = ("<html><body><h3>mesh key intake</h3>"
+                    "<form method='POST' action='/key-intake?k=" + _q["k"][0] + "'>"
+                    "ak <input name='ak'><br>sk <input name='sk' type='password'><br>"
+                    "bucket <input name='bucket' value='mesh-nodes'><br>"
+                    "endpoint <input name='endpoint' value='https://t3.storage.dev'><br>"
+                    "<button>submit</button></form></body></html>")
+            self.send_response(200); self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(html))); self.end_headers()
+            self.wfile.write(html.encode()); return
+        if _u.path == "/key-pull":
+            if not ok_token(_q):
+                auth_fail(self.client_address[0])
+                return self._json({"error": "unauthorized"}, 401)
+            if not key_pull_allowed(self.client_address[0], (_q.get("node") or [""])[0]):
+                return self._json({"error": "key window closed"}, 403)
+            return self._json({"ak": KEY_INTAKE.get("ak", ""), "sk": KEY_INTAKE.get("sk", ""),
+                               "bucket": KEY_INTAKE.get("bucket"), "endpoint": KEY_INTAKE.get("endpoint")})
+        if _u.path == "/key-status":
+            if not ok_token(_q):
+                return self._json({"error": "unauthorized"}, 401)
+            return self._json({"has_key": bool(KEY_INTAKE.get("ak")),
+                               "ak_prefix": (KEY_INTAKE.get("ak") or "")[:4],
+                               "ak_len": len(KEY_INTAKE.get("ak") or ""),
+                               "sk_len": len(KEY_INTAKE.get("sk") or ""), "window_pulls": KEY_WINDOW["pulls"],
+                               "window_open": time.time() < KEY_WINDOW["until"],
+                               "bucket": KEY_INTAKE.get("bucket"), "at": KEY_INTAKE.get("at")})
         u = urlparse(self.path); q = parse_qs(u.query)
         if u.path in ("/", "/health", "/heartbeat"):
             return self._json({"status": "ok", "service": NODE, "probe": "mesh-v1",
                                "time_utc": datetime.now(timezone.utc).isoformat(),
                                "uptime_seconds": round(time.time() - START)})
         if u.path == "/ws":
+            if not ok_token(q):
+                auth_fail(self.client_address[0])
+                return self._json({"error": "unauthorized"}, 401)
             return self._ws()
         if u.path == "/hold":
-            s = min(int((q.get("s") or ["10"])[0]), 120)
+            if not ok_token(q):
+                auth_fail(self.client_address[0])
+                return self._json({"error": "unauthorized"}, 401)
+            s = min(int((q.get("s") or ["10"])[0]), 30)
             self.send_response(200); self.send_header("Content-Type", "text/plain")
             self.send_header("Transfer-Encoding", "chunked"); self.end_headers()
             for i in range(s):
@@ -641,6 +820,9 @@ class Handler(BaseHTTPRequestHandler):
                 time.sleep(1)
             self.wfile.write(b"0\r\n\r\n"); return
         if not ok_token(q):
+            if auth_fail(self.client_address[0]) > 10:
+                time.sleep(2)
+                return self._json({"error": "rate limited"}, 429)
             return self._json({"error": "unauthorized"}, 401)
         if u.path == "/probe":
             return self._json(self_diag(self.headers.get("Host", "")))
@@ -680,6 +862,11 @@ class Handler(BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(min(n, 67108864)) if n else b""
         if u.path == "/echo":
+            if not ok_token(q):
+                auth_fail(self.client_address[0])
+                return self._json({"error": "unauthorized"}, 401)
+            if len(body) > 1048576:
+                return self._json({"error": "too large"}, 413)
             return self._json({"echo_bytes": len(body), "sha256": hashlib.sha256(body).hexdigest()})
         if not ok_token(q):
             return self._json({"error": "unauthorized"}, 401)
@@ -706,6 +893,18 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(out)
             return
+        if u.path == "/key-intake":
+            # S3 key handoff: token-gated, memory only, never logged/persisted.
+            try:
+                d = json.loads(body or b"{}")
+            except Exception:
+                d = {k: v[0] for k, v in parse_qs(body.decode()).items()}
+            KEY_INTAKE["ak"] = d.get("ak", ""); KEY_INTAKE["sk"] = d.get("sk", "")
+            KEY_INTAKE["bucket"] = d.get("bucket", "mesh-nodes")
+            KEY_INTAKE["endpoint"] = d.get("endpoint", "https://t3.storage.dev")
+            KEY_INTAKE["at"] = datetime.now(timezone.utc).isoformat()
+            key_window_open()
+            return self._json({"stored": True, "bucket": KEY_INTAKE["bucket"]})
         if u.path == "/mesh/register":
             d = json.loads(body or b"{}")
             return self._json(mesh_register(d.get("node", "anon"), d.get("caps")))
@@ -740,6 +939,7 @@ class Handler(BaseHTTPRequestHandler):
                 if ln == 126: ln = struct.unpack(">H", self.rfile.read(2))[0]
                 elif ln == 127: ln = struct.unpack(">Q", self.rfile.read(8))[0]
                 mask = self.rfile.read(4) if masked else b""
+                ln = min(ln, 65536)
                 payload = bytearray(self.rfile.read(ln))
                 if masked:
                     for i in range(len(payload)): payload[i] ^= mask[i % 4]
@@ -774,6 +974,41 @@ def app(environ, start_response):
         obj, code = mesh_poll((q.get("node") or ["anon"])[0], min(int((q.get("wait") or ["20"])[0]), 30)), "200 OK"
     elif path == "/mesh/nodes":
         obj, code = {"nodes": MESH["nodes"]}, "200 OK"
+    elif path == "/key-intake" and environ.get("REQUEST_METHOD") == "GET":
+        html = ("<html><body><h3>mesh key intake</h3>"
+                "<form method='POST' action='/key-intake?k=" + q["k"][0] + "'>"
+                "ak <input name='ak'><br>sk <input name='sk' type='password'><br>"
+                "bucket <input name='bucket' value='mesh-nodes'><br>"
+                "endpoint <input name='endpoint' value='https://t3.storage.dev'><br>"
+                "<button>submit</button></form></body></html>").encode()
+        start_response("200 OK", [("Content-Type", "text/html"),
+                                  ("Content-Length", str(len(html)))])
+        return [html]
+    elif path == "/key-status":
+        obj, code = {"has_key": bool(KEY_INTAKE.get("ak")), "bucket": KEY_INTAKE.get("bucket"),
+                     "ak_prefix": (KEY_INTAKE.get("ak") or "")[:4],
+                     "ak_len": len(KEY_INTAKE.get("ak") or ""), "sk_len": len(KEY_INTAKE.get("sk") or ""),
+                     "window_pulls": KEY_WINDOW["pulls"], "window_open": time.time() < KEY_WINDOW["until"],
+                     "at": KEY_INTAKE.get("at")}, "200 OK"
+    elif path == "/key-pull":
+        if key_pull_allowed(environ.get("REMOTE_ADDR", ""), (q.get("node") or [""])[0]):
+            obj, code = {"ak": KEY_INTAKE.get("ak", ""), "sk": KEY_INTAKE.get("sk", ""),
+                         "bucket": KEY_INTAKE.get("bucket"), "endpoint": KEY_INTAKE.get("endpoint")}, "200 OK"
+        else:
+            obj, code = {"error": "key window closed"}, "403 Forbidden"
+    elif path == "/key-intake" and environ.get("REQUEST_METHOD") == "POST":
+        length = int(environ.get("CONTENT_LENGTH") or 0)
+        raw = environ["wsgi.input"].read(length)
+        try:
+            d = json.loads(raw or b"{}")
+        except Exception:
+            d = {k: v[0] for k, v in parse_qs(raw.decode()).items()}
+        KEY_INTAKE.update({"ak": d.get("ak", ""), "sk": d.get("sk", ""),
+                           "bucket": d.get("bucket", "mesh-nodes"),
+                           "endpoint": d.get("endpoint", "https://t3.storage.dev"),
+                           "at": datetime.now(timezone.utc).isoformat()})
+        key_window_open()
+        obj, code = {"stored": True, "bucket": KEY_INTAKE["bucket"]}, "200 OK"
     elif path == "/exec-test":
         obj, code = {"node": NODE, "exec": exec_test()}, "200 OK"
     elif path == "/ts-status":
