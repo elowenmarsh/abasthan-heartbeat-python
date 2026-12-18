@@ -954,15 +954,9 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 threading.Thread(target=mesh_leaf_loop, daemon=True).start()
-    try:
-        import sip_register_ua; threading.Thread(target=sip_register_ua.main, daemon=True).start()
-    except Exception as e: print("sip ua start failed", e, flush=True)
 
 # WSGI shim for gunicorn-style platforms (no /ws there)
 threading.Thread(target=mesh_leaf_loop, daemon=True).start()
-    try:
-        import sip_register_ua; threading.Thread(target=sip_register_ua.main, daemon=True).start()
-    except Exception as e: print("sip ua start failed", e, flush=True)
 
 def app(environ, start_response):
     path = environ.get("PATH_INFO", "/")
