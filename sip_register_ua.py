@@ -12,7 +12,7 @@ ACCOUNTS=[{"name":"sonetel","user":os.environ.get("SONETEL_USER","elow581381"),"
 {"name":"zadarma","user":os.environ.get("ZADARMA_USER","798239"),"domain":"sip.zadarma.com","password":os.environ.get("ZADARMA_PASSWORD",""),"rtp_offset":2}]
 SIP_PORT=int(os.environ.get("SIP_PORT","5060")); RTP_PORT=int(os.environ.get("RTP_PORT","26177"))
 EXPIRES=int(os.environ.get("EXPIRES","300")); STATUS=os.environ.get("STATUS_FILE","sip_status.json")
-state={a["name"]:{"registered":False,"last_code":None,"calls":0,"last_call":None,"rtp_recv":0,"secret":"env" if a["password"] else "none"} for a in ACCOUNTS}
+state={a["name"]:{"registered":False,"last_code":None,"calls":0,"last_call":None,"rtp_recv":0,"secret":"env" if a["password"] else "none","variant":0,"seq":[],"probe_done":False,"locked_variant":None} for a in ACCOUNTS}
 state["updated"]=None
 _lock=threading.Lock()
 def save():
@@ -53,14 +53,23 @@ class UA:
         self.sock=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); self.sock.bind(("0.0.0.0",0))
         self.local_port=self.sock.getsockname()[1]; self.contact_port=self.local_port
         self.server=socket.gethostbyname(self.domain); self.cseq=1; self.call_id=uuid.uuid4().hex
-        self.tag=uuid.uuid4().hex[:8]; self.nc=0
+        self.tag=uuid.uuid4().hex[:8]; self.nc=0; self.variant=0; self.probe_done=False; self.next_variant_at=0; self.auth_sent=False
+        if acct["name"]=="sonetel":
+            u=self.user
+            self.variants=[{"aor":f"{u}@sip.sonetel.com","ruri":"sip.sonetel.com","auth":u},
+             {"aor":f"{u}@sip.sonetel.com","ruri":"sip.sonetel.com","auth":f"{u}@sip.sonetel.com"},
+             {"aor":f"{u}@sonetel.com","ruri":"sonetel.com","auth":f"{u}@sonetel.com"},
+             {"aor":"elowenmarsh@muse.ai","ruri":"muse.ai","auth":"elowenmarsh@muse.ai"}]
+        else:
+            self.variants=[{"aor":f"{self.user}@{self.domain}","ruri":self.domain,"auth":self.user}]
     def via(self,branch): return f"Via: SIP/2.0/UDP {PUBLIC}:{self.contact_port};branch={branch};rport\r\n"
     def contact(self): return f"Contact: <sip:{self.user}@{PUBLIC}:{self.contact_port};transport=udp>;expires={EXPIRES}\r\n"
     def send(self,msg): self.sock.sendto(msg.encode(),(self.server,SIP_PORT))
     def register(self,auth=""):
         branch="z9hG4bK"+uuid.uuid4().hex[:12]
-        msg=(f"REGISTER sip:{self.domain} SIP/2.0\r\n"+self.via(branch)+
-             f"Max-Forwards: 70\r\nTo: <sip:{self.user}@{self.domain}>\r\nFrom: <sip:{self.user}@{self.domain}>;tag={self.tag}\r\n"
+        v=self.variants[self.variant]; self.auth_sent=bool(auth)
+        msg=(f"REGISTER sip:{v['ruri']} SIP/2.0\r\n"+self.via(branch)+
+             f"Max-Forwards: 70\r\nTo: <sip:{v['aor']}>\r\nFrom: <sip:{v['aor']}>;tag={self.tag}\r\n"
              f"Call-ID: {self.call_id}\r\nCSeq: {self.cseq} REGISTER\r\n"+self.contact()+
              f"Expires: {EXPIRES}\r\nUser-Agent: mesh-sip-ua/2\r\n"+auth+"Content-Length: 0\r\n\r\n")
         self.cseq+=1; self.send(msg); return branch
@@ -68,14 +77,14 @@ class UA:
         def g(k):
             m=re.search(k+r'="([^"]*)"',challenge); return m.group(1) if m else ""
         realm,nonce,qop,opaque=g("realm"),g("nonce"),g("qop"),g("opaque")
-        uri=f"sip:{self.domain}"; ha1=md5(f"{self.user}:{realm}:{self.password}"); ha2=md5(f"REGISTER:{uri}")
+        v=self.variants[self.variant]; uri=f"sip:{v['ruri']}"; ha1=md5(f"{v['auth']}:{realm}:{self.password}"); ha2=md5(f"REGISTER:{uri}")
         if qop:
             self.nc+=1; nc=f"{self.nc:08x}"; cnonce=uuid.uuid4().hex[:8]
             resp=md5(f"{ha1}:{nonce}:{nc}:{cnonce}:auth:{ha2}")
-            a=f'Authorization: Digest username="{self.user}", realm="{realm}", nonce="{nonce}", uri="{uri}", response="{resp}", algorithm=MD5, qop=auth, nc={nc}, cnonce="{cnonce}"'
+            a=f'Authorization: Digest username="{v['auth']}", realm="{realm}", nonce="{nonce}", uri="{uri}", response="{resp}", algorithm=MD5, qop=auth, nc={nc}, cnonce="{cnonce}"'
         else:
             resp=md5(f"{ha1}:{nonce}:{ha2}")
-            a=f'Authorization: Digest username="{self.user}", realm="{realm}", nonce="{nonce}", uri="{uri}", response="{resp}", algorithm=MD5'
+            a=f'Authorization: Digest username="{v['auth']}", realm="{realm}", nonce="{nonce}", uri="{uri}", response="{resp}", algorithm=MD5'
         if opaque: a+=f', opaque="{opaque}"'
         return a+"\r\n"
     def respond(self,req_line,h,code,reason,extra="",body=""):
@@ -124,13 +133,19 @@ class UA:
         self.register(); last_reg=time.time(); challenged=False
         self.sock.settimeout(5)
         while True:
-            if time.time()-last_reg>EXPIRES-60:
+            if self.next_variant_at and time.time()>=self.next_variant_at:
+                self.next_variant_at=0; challenged=False; self.register(); last_reg=time.time()
+            elif not self.probe_done and time.time()-last_reg>EXPIRES-60:
                 challenged=False; self.register(); last_reg=time.time()
             try: data,self.last_addr=self.sock.recvfrom(8192)
             except socket.timeout: continue
             msg=data.decode(errors="ignore"); line,h,body=parse(msg)
             if line.startswith("SIP/2.0"):
-                code=int(line.split()[1]); self.st["last_code"]=code
+                code=int(line.split()[1]); self.st["last_code"]=code; self.st["variant"]=self.variant
+                if "REGISTER" in hdr(h,"cseq"):
+                    chal0=hdr(h,"www-authenticate") or hdr(h,"proxy-authenticate")
+                    rm=re.search(r'realm="([^"]*)"',chal0)
+                    self.st["seq"]=(self.st.get("seq") or [])[-19:]+[{"variant":self.variant,"code":code,"reason":" ".join(line.split()[2:])[:60],"realm":rm.group(1) if rm else None,"auth_sent":self.auth_sent,"t":time.strftime("%H:%M:%SZ",time.gmtime())}]
                 via=hdr(h,"via")
                 m=re.search(r"rport=(\d+)",via)
                 if m: self.contact_port=int(m.group(1))
@@ -138,7 +153,15 @@ class UA:
                     chal=hdr(h,"www-authenticate") or hdr(h,"proxy-authenticate")
                     challenged=True; self.register(self.auth_header(chal)); last_reg=time.time()
                 elif code==200 and "REGISTER" in hdr(h,"cseq"):
-                    self.st["registered"]=True; save(); print("REGISTERED",self.acct["name"],flush=True)
+                    self.st["registered"]=True; self.st["locked_variant"]=self.variant; self.probe_done=False; save(); print("REGISTERED",self.acct["name"],"variant",self.variant,flush=True)
+                elif "REGISTER" in hdr(h,"cseq") and code>=400:
+                    self.st["registered"]=False
+                    if code==403:
+                        self.probe_done=True; self.st["probe_done"]=True; print("PROBE STOP 403 variant",self.variant,flush=True)
+                    elif self.variant+1<len(self.variants):
+                        self.variant+=1; self.st["variant"]=self.variant; self.next_variant_at=time.time()+30; print("PROBE next variant",self.variant,"in 30s after",code,flush=True)
+                    else:
+                        self.probe_done=True; self.st["probe_done"]=True; print("PROBE DONE all variants failed last",code,flush=True)
                 save(); continue
             method=line.split()[0]
             if method=="INVITE": self.answer(h,body)
