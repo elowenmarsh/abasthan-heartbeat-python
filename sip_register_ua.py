@@ -56,14 +56,13 @@ class UA:
         self.tag=uuid.uuid4().hex[:8]; self.nc=0; self.variant=0; self.probe_done=False; self.next_variant_at=0; self.auth_sent=False
         if acct["name"]=="sonetel":
             u=self.user
-            self.variants=[{"aor":f"{u}@sip.sonetel.com","ruri":"sip.sonetel.com","auth":u},
-             {"aor":f"{u}@sip.sonetel.com","ruri":"sip.sonetel.com","auth":f"{u}@sip.sonetel.com"},
-             {"aor":f"{u}@sonetel.com","ruri":"sonetel.com","auth":f"{u}@sonetel.com"},
-             {"aor":"elowenmarsh@muse.ai","ruri":"muse.ai","auth":"elowenmarsh@muse.ai"}]
+            self.variants=[{"aor":"elowenmarsh@muse.ai","ruri":"muse.ai","auth":"elowenmarsh@muse.ai"}]
         else:
             self.variants=[{"aor":f"{self.user}@{self.domain}","ruri":self.domain,"auth":self.user}]
     def via(self,branch): return f"Via: SIP/2.0/UDP {PUBLIC}:{self.contact_port};branch={branch};rport\r\n"
-    def contact(self): return f"Contact: <sip:{self.user}@{PUBLIC}:{self.contact_port};transport=udp>;expires={EXPIRES}\r\n"
+    def contact(self):
+        aor=self.variants[self.variant]["aor"]
+        return f"Contact: <sip:{aor.split(chr(64))[0]}@{PUBLIC}:{self.contact_port};transport=udp>;expires={EXPIRES}\r\n"
     def send(self,msg): self.sock.sendto(msg.encode(),(self.server,SIP_PORT))
     def register(self,auth=""):
         branch="z9hG4bK"+uuid.uuid4().hex[:12]
@@ -149,7 +148,7 @@ class UA:
                 via=hdr(h,"via")
                 m=re.search(r"rport=(\d+)",via)
                 if m: self.contact_port=int(m.group(1))
-                if code in (401,407) and not challenged:
+                if code in (401,407) and not self.auth_sent:
                     chal=hdr(h,"www-authenticate") or hdr(h,"proxy-authenticate")
                     challenged=True; self.register(self.auth_header(chal)); last_reg=time.time()
                 elif code==200 and "REGISTER" in hdr(h,"cseq"):
