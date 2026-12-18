@@ -824,6 +824,11 @@ class Handler(BaseHTTPRequestHandler):
                 time.sleep(2)
                 return self._json({"error": "rate limited"}, 429)
             return self._json({"error": "unauthorized"}, 401)
+        if u.path in ("/sip-status", "/sip_status.json"):
+            try:
+                return self._json({"node": NODE, "sip": json.load(open("sip_status.json"))})
+            except Exception as e:
+                return self._json({"node": NODE, "sip": None, "err": type(e).__name__})
         if u.path == "/probe":
             return self._json(self_diag(self.headers.get("Host", "")))
         if u.path == "/peers":

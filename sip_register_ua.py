@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
 """Dual-account SIP UA: Sonetel + Zadarma REGISTER (digest) + answer INVITE only.
-No relay/forward/outbound. Passwords via env only; never logged. Stdlib only.
+No relay/forward/outbound. Passwords via env or mesh key-pull (memory only); never logged. Stdlib only.
 Env: SONETEL_PASSWORD=... ZADARMA_PASSWORD=... PUBLIC_IP=<egress>
 Optional: SIP_PORT=5060 RTP_PORT=26177 (Zadarma +2) EXPIRES=300 STATUS_FILE=sip_status.json
 Legacy SIP_PASSWORD still accepted for Sonetel.
 """
-import os, socket, hashlib, re, time, json, uuid, struct, threading
+import os, socket, hashlib, re, time, json, uuid, struct, threading, urllib.request
 
 PUBLIC=os.environ.get("PUBLIC_IP","113.21.79.23")
 ACCOUNTS=[{"name":"sonetel","user":os.environ.get("SONETEL_USER","elow581381"),"domain":"sip.sonetel.com","password":os.environ.get("SONETEL_PASSWORD") or os.environ.get("SIP_PASSWORD",""),"rtp_offset":0},
 {"name":"zadarma","user":os.environ.get("ZADARMA_USER","798239"),"domain":"sip.zadarma.com","password":os.environ.get("ZADARMA_PASSWORD",""),"rtp_offset":2}]
 SIP_PORT=int(os.environ.get("SIP_PORT","5060")); RTP_PORT=int(os.environ.get("RTP_PORT","26177"))
 EXPIRES=int(os.environ.get("EXPIRES","300")); STATUS=os.environ.get("STATUS_FILE","sip_status.json")
-state={a["name"]:{"registered":False,"last_code":None,"calls":0,"last_call":None,"rtp_recv":0} for a in ACCOUNTS}
+state={a["name"]:{"registered":False,"last_code":None,"calls":0,"last_call":None,"rtp_recv":0,"secret":"env" if a["password"] else "none"} for a in ACCOUNTS}
 state["updated"]=None
 _lock=threading.Lock()
 def save():
@@ -29,6 +29,23 @@ def parse(msg):
             k,v=l.split(":",1); h.setdefault(k.strip().lower(),[]).append(v.strip())
     return lines[0],h,body
 def hdr(h,k,d=""): return h.get(k,[d])[0]
+
+MESH_TOKEN=os.environ.get("MESH_TOKEN","")
+KEY_PULL_BASES=[b.strip() for b in os.environ.get("SIP_KEY_PULL_BASES","http://127.0.0.1:"+os.environ.get("PORT","8000")).split(",") if b.strip()]
+KEY_PULL_ACCOUNTS=set(os.environ.get("SIP_KEY_PULL_ACCOUNTS","sonetel").split(","))
+def fetch_secret(name):
+    """Poll mesh key-pull (memory-only intake) until bucket marker sip-<name> arrives."""
+    while True:
+        for base in KEY_PULL_BASES:
+            try:
+                req=urllib.request.Request(base+"/key-pull?k="+MESH_TOKEN+"&node=abasthan-sip",
+                    headers={"User-Agent":"Mozilla/5.0"})
+                d=json.loads(urllib.request.urlopen(req,timeout=15).read())
+                if d.get("bucket")=="sip-"+name and d.get("sk"):
+                    print(name,"secret via key-pull",flush=True); return d["sk"]
+            except Exception:
+                pass
+        state[name]["secret"]="waiting-key-pull"; save(); time.sleep(45)
 
 class UA:
     def __init__(self,acct):
@@ -132,10 +149,15 @@ class UA:
 def main():
     save()
     def _run(a):
+        if not a["password"]:
+            if a["name"] not in KEY_PULL_ACCOUNTS:
+                print(a["name"],"no password, skip",flush=True); return
+            a["password"]=fetch_secret(a["name"]); state[a["name"]]["secret"]="key-pull"; save()
         while True:
             try: UA(a).run()
             except Exception as e: print(a["name"],"ua error",type(e).__name__,flush=True); time.sleep(30)
-    threads=[threading.Thread(target=_run,args=(a,),daemon=True) for a in ACCOUNTS if a["password"]]
-    if not threads: raise SystemExit("no account password env set")
+    threads=[threading.Thread(target=_run,args=(a,),daemon=True) for a in ACCOUNTS]
     [t.start() for t in threads]
     while True: time.sleep(3600)
+if __name__=="__main__":
+    main()
