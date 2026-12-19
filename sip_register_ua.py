@@ -136,7 +136,7 @@ class UA:
         self.register(); last_reg=time.time(); challenged=False
         self.sock.settimeout(5)
         while True:
-            if self.auth_sent and not self.st["registered"] and time.time()-last_reg>20:
+            if self.auth_sent and not self.st["registered"] and time.time()-last_reg>180:
                 self.auth_sent=False
                 self.variant=(self.variant+1)%len(self.variants); self.st["variant"]=self.variant
                 self.register(); last_reg=time.time(); save()
