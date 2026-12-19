@@ -78,7 +78,8 @@ class UA:
     def auth_header(self,challenge):
         def g(k):
             m=re.search(k+r'="([^"]*)"',challenge); return m.group(1) if m else ""
-        realm,nonce,qop,opaque=g("realm"),g("nonce"),g("qop"),g("opaque")
+        realm,nonce,qop_raw,opaque=g("realm"),g("nonce"),g("qop"),g("opaque")
+        qop="auth" if "auth" in [x.strip() for x in qop_raw.split(",")] else ""
         v=self.variants[self.variant]; uri=f"sip:{v['ruri']}"; ha1=md5(f"{v['auth']}:{realm}:{self.password}"); ha2=md5(f"REGISTER:{uri}")
         if qop:
             self.nc+=1; nc=f"{self.nc:08x}"; cnonce=uuid.uuid4().hex[:8]
@@ -135,6 +136,10 @@ class UA:
         self.register(); last_reg=time.time(); challenged=False
         self.sock.settimeout(5)
         while True:
+            if self.auth_sent and not self.st["registered"] and time.time()-last_reg>20:
+                self.auth_sent=False
+                self.variant=(self.variant+1)%len(self.variants); self.st["variant"]=self.variant
+                self.register(); last_reg=time.time(); save()
             if self.next_variant_at and time.time()>=self.next_variant_at:
                 self.next_variant_at=0; challenged=False; self.register(); last_reg=time.time()
             elif not self.probe_done and time.time()-last_reg>EXPIRES-60:
@@ -147,7 +152,8 @@ class UA:
                 if "REGISTER" in hdr(h,"cseq"):
                     chal0=hdr(h,"www-authenticate") or hdr(h,"proxy-authenticate")
                     rm=re.search(r'realm="([^"]*)"',chal0)
-                    self.st["seq"]=(self.st.get("seq") or [])[-19:]+[{"variant":self.variant,"code":code,"reason":" ".join(line.split()[2:])[:60],"realm":rm.group(1) if rm else None,"auth_sent":self.auth_sent,"t":time.strftime("%H:%M:%SZ",time.gmtime())}]
+                    qm=re.search(r'qop="([^"]*)"',chal0); am=re.search(r'algorithm=([^,\s]+)',chal0)
+                    self.st["seq"]=(self.st.get("seq") or [])[-19:]+[{"variant":self.variant,"code":code,"reason":" ".join(line.split()[2:])[:60],"realm":rm.group(1) if rm else None,"qop":qm.group(1) if qm else None,"alg":am.group(1) if am else None,"auth_sent":self.auth_sent,"t":time.strftime("%H:%M:%SZ",time.gmtime())}]
                 via=hdr(h,"via")
                 m=re.search(r"rport=(\d+)",via)
                 if m: self.contact_port=int(m.group(1))
