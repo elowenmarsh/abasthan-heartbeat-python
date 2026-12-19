@@ -56,7 +56,10 @@ class UA:
         self.tag=uuid.uuid4().hex[:8]; self.nc=0; self.variant=0; self.probe_done=False; self.next_variant_at=0; self.auth_sent=False
         if acct["name"]=="sonetel":
             u=self.user
-            self.variants=[{"aor":"elowenmarsh@muse.ai","ruri":"muse.ai","auth":"elowenmarsh@muse.ai"}]
+            self.variants=[{"aor":"elowenmarsh@muse.ai","ruri":"muse.ai","auth":"elow581381"},
+{"aor":"elowenmarsh@muse.ai","ruri":"muse.ai","auth":"elow581381@sip.sonetel.com"},
+{"aor":"elowenmarsh@muse.ai","ruri":"muse.ai","auth":"elowenmarsh@muse.ai"},
+{"aor":"elow581381@sip.sonetel.com","ruri":"sip.sonetel.com","auth":"elow581381"}]
         else:
             self.variants=[{"aor":f"{self.user}@{self.domain}","ruri":self.domain,"auth":self.user}]
     def via(self,branch): return f"Via: SIP/2.0/UDP {PUBLIC}:{self.contact_port};branch={branch};rport\r\n"
@@ -160,7 +163,7 @@ class UA:
                     elif self.variant+1<len(self.variants):
                         self.variant+=1; self.st["variant"]=self.variant; self.next_variant_at=time.time()+30; print("PROBE next variant",self.variant,"in 30s after",code,flush=True)
                     else:
-                        self.probe_done=True; self.st["probe_done"]=True; print("PROBE DONE all variants failed last",code,flush=True)
+                        self.variant=0; self.st["variant"]=0; self.next_variant_at=time.time()+600; print("PROBE all variants failed last",code,"retry in 600s",flush=True)
                 save(); continue
             method=line.split()[0]
             if method=="INVITE": self.answer(h,body)
